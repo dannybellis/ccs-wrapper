@@ -9,16 +9,19 @@
 #   ccs --ls      pick one of your Claude sessions with fzf and resume it
 #                 (Esc starts nothing). Without fzf, or when piped, it just
 #                 lists them, newest first.
+#   ccs --usage   show your 5-hour, weekly and Fable usage (Claude account
+#                 logins only)
 #   ccs --help
 #
-# --ls, -r and finding sessions ccs didn't start need jq.
-# The transcript-reading logic and its speed-ups are adapted from
-# list_claude_sessions.sh.
+# --ls, -r, --usage and finding sessions ccs didn't start need jq; --usage
+# also needs curl. The transcript-reading logic and its speed-ups are adapted
+# from list_claude_sessions.sh, and --usage from cc_usage.sh.
 
-_ccs_usage() {
+_ccs_help() {
   echo "usage: ccs <name>     open/create a tmux + Claude session called <name>"
   echo "       ccs -r <id>    resume any session by ID (prefix from ccs --ls is enough)"
   echo "       ccs --ls       pick a session to resume (fzf), or list them if piped / no fzf"
+  echo "       ccs --usage    show your 5-hour, weekly and Fable usage"
 }
 
 _ccs_claude_dir() { echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; }
@@ -301,6 +304,93 @@ _ccs_find_named() {
   _ccs_scan "$1" "${files[@]}" | awk -F'\t' '$6 == "1" { print $1 }'
 }
 
+# --- Plan usage (adapted from cc_usage.sh) ------------------------------------
+
+# Newer responses put live data in a "limits" array (kind: session / weekly_all /
+# weekly_scoped); older ones use flat five_hour / seven_day keys. Try both.
+# Reset times are shown in your local time zone.
+_CCS_JQ_USAGE='
+  def pct: if . == null then "n/a" else "\(. * 10 | round / 10)%" end;
+  def rpad(n): . + (" " * (n - length));
+
+  # resets_at -> unix seconds. Accepts ISO 8601 with optional fractional seconds
+  # and a Z or +HH:MM offset, or a unix timestamp in seconds or milliseconds.
+  def epoch:
+    if type == "number" then (if . > 1e12 then . / 1000 else . end)
+    elif type == "string" then
+      [capture("^(?<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<tz>Z|[+-][0-9]{2}:?[0-9]{2})?$")][0] as $m
+      | if $m == null then null else
+          ($m.tz // "Z") as $tz
+          | ($m.dt + "Z" | fromdateiso8601)
+            - (if $tz == "Z" then 0
+               else (($tz[1:3] | tonumber) * 3600 + ($tz[-2:] | tonumber) * 60)
+                    * (if $tz[0:1] == "-" then -1 else 1 end)
+               end)
+        end
+    else null end;
+
+  # seconds -> "4d 12h", "2h 13m", "5m" (rounded up to the minute)
+  def dur:
+    if . <= 0 then "now" else
+      (. / 60 | ceil) as $m
+      | ($m / 1440 | floor) as $d | ($m % 1440 / 60 | floor) as $h | ($m % 60) as $mi
+      | if $d > 0 then "in \($d)d \($h)h" elif $h > 0 then "in \($h)h \($mi)m" else "in \($mi)m" end
+    end;
+
+  def norm: if . == null then null else {pct: (.percent // .utilization), reset: .resets_at} end;
+
+  (.limits // []) as $l
+  | def pick(f): [$l[] | select(f)][0];
+    def row(name; x):
+      (x | norm) as $r
+      | (($r.reset // null) | epoch) as $t
+      | ((name + ":") | rpad(9))
+        + (($r.pct | pct) | rpad(7))
+        + (if $t == null then ""
+           else "resets \($t | strflocaltime("%a %d %b %H:%M"))  (\($t - now | dur))" end)
+      | sub(" +$"; "");
+
+  row("5-hour"; pick(.kind == "session")    // .five_hour),
+  row("Weekly"; pick(.kind == "weekly_all") // .seven_day),
+  row("Fable";  pick(.kind == "weekly_scoped"
+                     and ((.scope.model.display_name // "") | test("fable"; "i"))))
+'
+
+# Prints your 5-hour, weekly and Fable usage without launching claude.
+_ccs_plan_usage() {
+  _ccs_need_jq || return
+  command -v curl >/dev/null 2>&1 || { echo "ccs: --usage needs curl" >&2; return 1; }
+
+  # Claude Code's login: in the macOS keychain, or a file elsewhere (also tried
+  # on macOS if the keychain has nothing, e.g. with CLAUDE_CONFIG_DIR set).
+  local creds="" token resp code
+  if [[ "${OSTYPE:-}" == darwin* ]]; then
+    creds=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null)
+  fi
+  [ -n "$creds" ] || creds=$(command cat "$(_ccs_claude_dir)/.credentials.json" 2>/dev/null)
+  token=$(printf '%s' "$creds" | jq -r '.claudeAiOauth.accessToken // empty' 2>/dev/null)
+  if [ -z "$token" ]; then
+    echo "ccs: no Claude login found. Run claude and log in with your Claude account" \
+         "(usage limits apply to Claude plans, not API keys)." >&2
+    return 1
+  fi
+
+  # The token reaches curl on stdin, so it never appears in the process list.
+  resp=$(printf 'Authorization: Bearer %s\n' "$token" |
+         curl -s --max-time 15 -w '\n%{http_code}' -H @- \
+              -H "anthropic-beta: oauth-2025-04-20" \
+              https://api.anthropic.com/api/oauth/usage)
+  code=${resp##*$'\n'}
+  case "$code" in
+    200) ;;
+    401) echo "ccs: usage request failed (HTTP 401). Run claude once to refresh your login, then try again." >&2
+         return 1 ;;
+    000|"") echo "ccs: couldn't reach api.anthropic.com" >&2; return 1 ;;
+    *)   echo "ccs: usage request failed (HTTP $code)" >&2; return 1 ;;
+  esac
+  printf '%s' "${resp%$'\n'*}" | jq -r "$_CCS_JQ_USAGE"
+}
+
 # --- tmux --------------------------------------------------------------------
 
 _ccs_attach() {
@@ -426,7 +516,8 @@ ccs() {
   case "$name" in
     --ls|-l)        _ccs_ls; return ;;
     -r|--resume)    _ccs_resume_id "${2:-}"; return ;;
-    -h|--help|"")   _ccs_usage; [ -n "$name" ]; return ;;
+    --usage|-u)     _ccs_plan_usage; return ;;
+    -h|--help|"")   _ccs_help; [ -n "$name" ]; return ;;
     -*) echo "ccs: unknown option '$name' (try ccs --help)" >&2; return 1 ;;
   esac
   case "$name" in *$'\t'*|*$'\n'*) echo "ccs: name can't contain tabs or newlines" >&2; return 1 ;; esac
